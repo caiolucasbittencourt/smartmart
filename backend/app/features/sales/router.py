@@ -1,5 +1,6 @@
-from fastapi import APIRouter, UploadFile, File, Depends
+from fastapi import APIRouter, UploadFile, File, Depends, HTTPException
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 import pandas as pd
 import io
 
@@ -10,43 +11,54 @@ router = APIRouter(tags=["Sales"])
 
 @router.post("/upload/sales")
 async def upload_sales(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    content = await file.read()
-    df = pd.read_csv(io.StringIO(content.decode('utf-8')))
-    
-    # Lógica de processamento
-    df['date_obj'] = pd.to_datetime(df['date'])
-    df['month_str'] = df['date_obj'].dt.strftime('%b') 
-    
-    for _, row in df.iterrows():
-        sale = Sale(
-            id=row['id'],
-            product_id=row['product_id'], 
-            date=row['date'],
-            month=row['month_str'],
-            quantity=row['quantity'], 
-            total_price=row['total_price']
-        )
-        db.merge(sale)
-    db.commit()
-    return {"message": "Vendas importadas!"}
+    # Validação
+    if not file.filename.endswith('.csv'):
+        raise HTTPException(status_code=400, detail="O arquivo deve ser um CSV.")
+
+    try:
+        content = await file.read()
+        df = pd.read_csv(io.StringIO(content.decode('utf-8')))
+
+        # Processamento
+        df['date_obj'] = pd.to_datetime(df['date'])
+        df['month_str'] = df['date_obj'].dt.strftime('%b') 
+        sales_objects = []
+        
+        for _, row in df.iterrows():
+            sales_objects.append(
+                Sale(
+                    id=int(row['id']),
+                    product_id=int(row['product_id']), 
+                    date=str(row['date']),
+                    month=str(row['month_str']),
+                    quantity=int(row['quantity']), 
+                    total_price=float(row['total_price'])
+                )
+            )
+        db.bulk_save_objects(sales_objects) 
+        db.commit()
+
+        return {"message": f"{len(sales_objects)} vendas importadas com sucesso!"}
+
+    except Exception as e:
+        db.rollback()
+        print(f"Erro ao processar CSV: {e}")
+        raise HTTPException(status_code=500, detail="Erro ao processar o arquivo. Verifique o formato.")
 
 @router.get("/dashboard/stats")
 def get_dashboard_stats(db: Session = Depends(get_db)):
-    total_sales = db.query(Sale).count()
-    revenue = db.query(Sale).with_entities(Sale.total_price).all()
-    total_revenue = sum([r[0] for r in revenue]) if revenue else 0
     
-    # Agrupamento
-    sales_by_month = {}
-    all_sales = db.query(Sale).all()
-    for sale in all_sales:
-        m = sale.month
-        if m not in sales_by_month:
-            sales_by_month[m] = 0
-        sales_by_month[m] += sale.total_price
+    total_sales = db.query(func.count(Sale.id)).scalar()
+    total_revenue = db.query(func.sum(Sale.total_price)).scalar() or 0
+    sales_by_month_query = db.query(
+        Sale.month, 
+        func.sum(Sale.total_price)
+    ).group_by(Sale.month).all()
     
-    chart_data = [{"name": k, "val": v} for k, v in sales_by_month.items()]
+    # Formata
+    chart_data = [{"name": month, "val": total} for month, total in sales_by_month_query]
     
+    # Ordenação
     order = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     chart_data.sort(key=lambda x: order.index(x["name"]) if x["name"] in order else 99)
 
